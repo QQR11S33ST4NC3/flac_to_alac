@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Чтение FLAC-тегов, поиск обложек и обогащение из MusicBrainz,
-запись iTunes-атомов в M4A через mutagen."""
+"""Чтение метаданных (FLAC и WAV), поиск обложек, запись iTunes-атомов."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import musicbrainzngs
 from mutagen.flac import FLAC
+from mutagen.wave import WAVE
 from mutagen.mp4 import MP4, MP4Cover
 
 from config import MUSICBRAINZ_USERAGENT
@@ -15,13 +16,36 @@ from config import MUSICBRAINZ_USERAGENT
 musicbrainzngs.set_useragent(*MUSICBRAINZ_USERAGENT)
 
 
+_EMPTY_META = {
+    "title": None, "artist": None, "album": None,
+    "albumartist": None, "date": None, "genre": None,
+    "tracknumber": None, "tracktotal": None,
+    "discnumber": None, "disctotal": None,
+    "composer": None, "compilation": None, "artwork": None,
+}
+
+
 class MetadataHelper:
-    # Кэш по (artist, album) — один запрос на альбом, не на трек.
     _album_cache: dict[tuple[str, str], dict | None] = {}
 
-    # ---------------- FLAC reading ----------------
+    # ==================================================================
+    # Public dispatcher
+    # ==================================================================
     @staticmethod
-    def read_flac_metadata(file_path: Path) -> dict:
+    def read_metadata(file_path: Path) -> dict:
+        ext = file_path.suffix.lower()
+        if ext == ".flac":
+            return MetadataHelper._read_flac_metadata(file_path)
+        if ext == ".wav":
+            return MetadataHelper._read_wav_metadata(file_path)
+        print(f"  [metadata] unsupported input format: {ext}, using filename")
+        return MetadataHelper._parse_filename(file_path)
+
+    # ==================================================================
+    # FLAC
+    # ==================================================================
+    @staticmethod
+    def _read_flac_metadata(file_path: Path) -> dict:
         audio = FLAC(file_path)
         tags = audio.tags or {}
 
@@ -50,7 +74,115 @@ class MetadataHelper:
             "artwork":     artwork,
         }
 
-    # ---------------- Image validation ----------------
+    # ==================================================================
+    # WAV
+    # ==================================================================
+    @staticmethod
+    def _read_wav_metadata(file_path: Path) -> dict:
+        """WAV может содержать ID3-чанк или RIFF INFO-чанк.
+        mutagen.wave.WAVE читает оба варианта. Если тегов нет —
+        вытаскиваем artist/title/track из имени файла."""
+        meta = dict(_EMPTY_META)
+
+        try:
+            audio = WAVE(file_path)
+            tags = audio.tags or {}
+        except Exception as exc:
+            print(f"  [wav] parse error: {exc}")
+            tags = {}
+
+        def first(*keys):
+            for k in keys:
+                try:
+                    v = tags.get(k)
+                except Exception:
+                    v = None
+                if not v:
+                    continue
+                # ID3-фрейм возвращает объект с .text
+                if hasattr(v, "text") and v.text:
+                    return str(v.text[0])
+                # _WaveRIFFTags / dict возвращают строку
+                return str(v)
+            return None
+
+        # ID3 (TIT2/TPE1/…) сначала, потом RIFF INFO (INAM/IART/…)
+        meta["title"]       = first("TIT2", "INAM")
+        meta["artist"]      = first("TPE1", "IART")
+        meta["album"]       = first("TALB", "IPRD")
+        meta["albumartist"] = first("TPE2")
+        meta["date"]        = first("TDRC", "ICRD")
+        meta["genre"]       = first("TCON", "IGNR")
+        meta["composer"]    = first("TCOM", "IMUS")
+
+        track = first("TRCK", "ITRK")
+        if track:
+            if "/" in track:
+                n, t = track.split("/", 1)
+                meta["tracknumber"] = n
+                meta["tracktotal"] = t
+            else:
+                meta["tracknumber"] = track
+
+        disc = first("TPOS")
+        if disc:
+            if "/" in disc:
+                n, t = disc.split("/", 1)
+                meta["discnumber"] = n
+                meta["disctotal"] = t
+            else:
+                meta["discnumber"] = disc
+
+        # Обложка из APIC-фрейма (если кто-то её вписал)
+        try:
+            for k in tags.keys():
+                if str(k).startswith("APIC"):
+                    meta["artwork"] = tags[k].data
+                    break
+        except Exception:
+            pass
+
+        # Fallback: имя файла для пустых полей
+        if not meta["title"] or not meta["artist"]:
+            parsed = MetadataHelper._parse_filename(file_path)
+            for k, v in parsed.items():
+                if v and not meta.get(k):
+                    meta[k] = v
+
+        return meta
+
+    # ==================================================================
+    # Filename fallback
+    # ==================================================================
+    @staticmethod
+    def _parse_filename(file_path: Path) -> dict:
+        """Пытается извлечь номер трека, артиста и название из имени файла.
+
+        Примеры: '01 - Artist - Title.wav', 'Artist - Title.wav',
+                 '01 Title.wav', 'Title.wav'.
+        """
+        meta = dict(_EMPTY_META)
+        stem = file_path.stem
+
+        # Ведущий номер трека: '01 ', '01. ', '01 - ', '01_'
+        m = re.match(r"^(\d{1,3})[.\s\-_]+(.+)$", stem)
+        if m:
+            meta["tracknumber"] = str(int(m.group(1)))
+            stem = m.group(2).strip()
+
+        # 'Artist - Title'
+        if " - " in stem:
+            artist, title = stem.split(" - ", 1)
+            meta["artist"] = artist.strip()
+            meta["title"] = title.strip()
+        else:
+            meta["title"] = stem
+
+        return meta
+
+    # ==================================================================
+    # Image validation
+    # ==================================================================
     @staticmethod
     def is_valid_image(data: bytes) -> str | None:
         if not data or len(data) < 12:
@@ -61,7 +193,9 @@ class MetadataHelper:
             return "png"
         return None
 
-    # ---------------- Cover fetching ----------------
+    # ==================================================================
+    # Cover fetching
+    # ==================================================================
     @staticmethod
     def fetch_cover_art(title, artist, album) -> bytes | None:
         strategies = []
@@ -100,7 +234,9 @@ class MetadataHelper:
         print("  [cover] no cover found")
         return None
 
-    # ---------------- MusicBrainz enrichment ----------------
+    # ==================================================================
+    # MusicBrainz enrichment
+    # ==================================================================
     @staticmethod
     def _get_album_info(artist: str, album: str) -> dict | None:
         key = (
@@ -122,7 +258,6 @@ class MetadataHelper:
             if not releases:
                 MetadataHelper._album_cache[key] = None
                 return None
-
             release_id = releases[0]["id"]
             detail = musicbrainzngs.get_release_by_id(
                 release_id,
@@ -142,6 +277,26 @@ class MetadataHelper:
 
     @staticmethod
     def fetch_metadata_from_internet(title, artist, album) -> dict:
+        # Если нет album, но есть artist+title — ищем по recording
+        if not album and artist and title:
+            try:
+                print(f'  [metadata] recording search: artist:"{artist}" AND recording:"{title}"')
+                result = musicbrainzngs.search_recordings(
+                    query=f'artist:"{artist}" AND recording:"{title}"',
+                    limit=3,
+                )
+                recs = result.get("recording-list", [])
+                for rec in recs:
+                    releases = rec.get("release-list", [])
+                    if releases:
+                        album_name = releases[0].get("title")
+                        if album_name:
+                            print(f"  [metadata] resolved album: {album_name!r}")
+                            album = album_name
+                            break
+            except Exception as exc:
+                print(f"  [metadata] recording lookup failed: {exc}")
+
         rel = MetadataHelper._get_album_info(artist, album)
         if not rel:
             return {}
@@ -157,6 +312,8 @@ class MetadataHelper:
             if albumartist:
                 enriched["albumartist"] = albumartist
 
+        if rel.get("title") and not album:
+            enriched["album"] = rel["title"]
         if rel.get("date"):
             enriched["date"] = rel["date"]
 
@@ -188,7 +345,9 @@ class MetadataHelper:
 
         return enriched
 
-    # ---------------- M4A writing ----------------
+    # ==================================================================
+    # M4A writing (unchanged)
+    # ==================================================================
     @staticmethod
     def write_m4a_tags(
         m4a_path: Path,

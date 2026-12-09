@@ -1,7 +1,5 @@
-
 # -*- coding: utf-8 -*-
-"""Оркестрация конвертации одного файла: чтение тегов → обогащение →
-обложка → ffmpeg → запись атомов → сохранение картинки рядом."""
+"""Оркестрация конвертации одного файла."""
 
 from __future__ import annotations
 
@@ -29,11 +27,13 @@ class ConversionService:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     def process_file(self, input_path: Path) -> Path:
+        self.converter.validate_input(input_path)
+
         output_path = self.output_dir / (
             input_path.stem + self.converter.extension
         )
 
-        meta = MetadataHelper.read_flac_metadata(input_path)
+        meta = MetadataHelper.read_metadata(input_path)
         print(
             f"  title={meta['title']!r} album={meta['album']!r} "
             f"artist={meta['artist']!r} albumartist={meta['albumartist']!r}"

@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Все константы проекта. Импортирует только stdlib — можно безопасно
-импортировать до установки зависимостей."""
+"""Все константы проекта. Импортирует только stdlib."""
 
 REQUIRED_PACKAGES = {
     "PyQt6": "PyQt6",
@@ -8,8 +7,8 @@ REQUIRED_PACKAGES = {
     "musicbrainzngs": "musicbrainzngs",
 }
 
-# Расширения файлов, которые приложение принимает на входе.
-INPUT_EXTENSIONS = [".flac"]
+# Поддерживаемые входные расширения (для сканирования папки в UI).
+INPUT_EXTENSIONS = [".flac", ".wav"]
 
 MUSICBRAINZ_USERAGENT = (
     "FlacToAlacApp",

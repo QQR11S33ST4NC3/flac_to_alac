@@ -1,16 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Базовый класс конвертера и реестр.
-
-Чтобы добавить новый формат — создайте подкласс BaseConverter
-и повесьте на него декоратор @register_converter.
-"""
+"""Базовый класс конвертера и реестр."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 
-# name -> class
 CONVERTERS: dict[str, type["BaseConverter"]] = {}
 
 
@@ -20,14 +15,12 @@ def register_converter(cls: type["BaseConverter"]) -> type["BaseConverter"]:
 
 
 class BaseConverter:
-    """Преобразует один входной аудиофайл в выходной.
-
-    Подкласс настраивает только codec-specific аргументы FFmpeg.
-    Всё остальное (map, metadata, вывод) — в базовом классе.
-    """
-
     display_name: str = "Unknown"
     extension: str = ".bin"
+
+    # Какие входные расширения принимает этот конвертер.
+    # Пустой список = «любое, что умеет FFmpeg».
+    input_extensions: list[str] = []
 
     def build_ffmpeg_command(
         self, input_path: Path, output_path: Path
@@ -43,3 +36,11 @@ class BaseConverter:
 
     def codec_args(self) -> list[str]:
         raise NotImplementedError
+
+    def validate_input(self, path: Path) -> None:
+        if self.input_extensions and path.suffix.lower() not in self.input_extensions:
+            raise ValueError(
+                f"{self.display_name} принимает только "
+                f"{', '.join(self.input_extensions)}; "
+                f"получено: {path.suffix}"
+            )

@@ -21,8 +21,8 @@ from ui.worker import ConversionWorker
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("FLAC → ALAC Converter")
-        self.resize(780, 600)
+        self.setWindowTitle("Audio → ALAC Converter")
+        self.resize(780, 620)
 
         self.input_dir: Path | None = None
         self.output_dir: Path | None = None
@@ -31,7 +31,9 @@ class MainWindow(QWidget):
         self._check_ffmpeg()
         self._build_ui()
 
-    # ---------------- FFmpeg ----------------
+    # ==================================================================
+    # FFmpeg check
+    # ==================================================================
     def _check_ffmpeg(self) -> None:
         if shutil.which("ffmpeg") is None:
             QMessageBox.critical(
@@ -42,14 +44,16 @@ class MainWindow(QWidget):
                 f"Windows: {FFMPEG_WINDOWS_HINT}",
             )
 
-    # ---------------- UI ----------------
+    # ==================================================================
+    # UI construction
+    # ==================================================================
     def _build_ui(self) -> None:
         layout = QVBoxLayout()
 
-        # --- Source ---
+        # --- Source folder ---
         input_row = QHBoxLayout()
         self.input_label = QLineEdit()
-        self.input_label.setPlaceholderText("Source folder with FLAC files…")
+        self.input_label.setPlaceholderText("Source folder with audio files…")
         self.input_label.setReadOnly(True)
         input_btn = QPushButton("Choose source folder")
         input_btn.clicked.connect(self._choose_input_dir)
@@ -58,7 +62,7 @@ class MainWindow(QWidget):
         input_row.addWidget(input_btn)
         layout.addLayout(input_row)
 
-        # --- Destination ---
+        # --- Output folder ---
         output_row = QHBoxLayout()
         self.output_label = QLineEdit()
         self.output_label.setPlaceholderText("Destination folder for ALAC files…")
@@ -70,16 +74,17 @@ class MainWindow(QWidget):
         output_row.addWidget(output_btn)
         layout.addLayout(output_row)
 
-        # --- Format ---
+        # --- Output format selector ---
         format_row = QHBoxLayout()
         format_row.addWidget(QLabel("Output format:"))
         self.format_combo = QComboBox()
         self.format_combo.addItems(list(CONVERTERS.keys()))
+        self.format_combo.currentIndexChanged.connect(self._on_format_changed)
         format_row.addWidget(self.format_combo)
         format_row.addStretch()
         layout.addLayout(format_row)
 
-        # --- Cover options ---
+        # --- Cover art options ---
         cover_row = QHBoxLayout()
         self.keep_embedded = QComboBox()
         self.keep_embedded.addItems(
@@ -105,16 +110,17 @@ class MainWindow(QWidget):
         layout.addLayout(meta_row)
 
         # --- File list ---
-        layout.addWidget(QLabel("FLAC files found:"))
+        self.files_label = QLabel("Audio files found:")
+        layout.addWidget(self.files_label)
         self.file_list = QListWidget()
         layout.addWidget(self.file_list, 1)
 
-        # --- Progress ---
+        # --- Progress bar ---
         self.progress = QProgressBar()
         self.progress.setTextVisible(True)
         layout.addWidget(self.progress)
 
-        # --- Convert ---
+        # --- Convert button ---
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         self.convert_btn = QPushButton("▶ Convert")
@@ -125,7 +131,9 @@ class MainWindow(QWidget):
 
         self.setLayout(layout)
 
-    # ---------------- Directory pickers ----------------
+    # ==================================================================
+    # Directory pickers
+    # ==================================================================
     def _choose_input_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Choose source folder")
         if not folder:
@@ -142,33 +150,96 @@ class MainWindow(QWidget):
         self.output_label.setText(folder)
         self._update_convert_button()
 
+    # ==================================================================
+    # Scanning
+    # ==================================================================
     def _scan_input_dir(self) -> None:
         self.file_list.clear()
         if not self.input_dir:
+            self._update_convert_button()
             return
+
         files: list[Path] = []
         for ext in INPUT_EXTENSIONS:
             files.extend(self.input_dir.rglob(f"*{ext}"))
-        for f in sorted(files):
+            files.extend(self.input_dir.rglob(f"*{ext.upper()}"))
+
+        # Уникализируем (на случай регистронезависимых ФС)
+        seen: set[Path] = set()
+        unique_files: list[Path] = []
+        for f in files:
+            if f not in seen:
+                seen.add(f)
+                unique_files.append(f)
+
+        for f in sorted(unique_files):
             self.file_list.addItem(str(f.relative_to(self.input_dir)))
+
+        self.files_label.setText(
+            f"Audio files found ({len(unique_files)}):"
+        )
+        self._update_convert_button()
+
+    def _on_format_changed(self, _index: int) -> None:
+        """При смене формата подсвечиваем, сколько файлов подходит."""
+        if not self.input_dir:
+            return
+        converter = CONVERTERS[self.format_combo.currentText()]()
+        accepted = converter.input_extensions
+        if not accepted:
+            return
+
+        total = self.file_list.count()
+        matching = sum(
+            1 for i in range(total)
+            if Path(self.file_list.item(i).text()).suffix.lower() in accepted
+        )
+        exts = ", ".join(accepted)
+        self.files_label.setText(
+            f"Audio files found ({total}, {matching} match {exts}):"
+        )
         self._update_convert_button()
 
     def _update_convert_button(self) -> None:
-        self.convert_btn.setEnabled(
-            self.file_list.count() > 0 and self.output_dir is not None
-        )
+        has_files = self.file_list.count() > 0
+        has_output = self.output_dir is not None
+        self.convert_btn.setEnabled(has_files and has_output)
 
-    # ---------------- Conversion ----------------
+    # ==================================================================
+    # Conversion
+    # ==================================================================
     def _start_conversion(self) -> None:
         if not self.input_dir or not self.output_dir:
             return
 
-        files = [
+        converter = CONVERTERS[self.format_combo.currentText()]()
+
+        # Отбираем только файлы, которые принимает выбранный конвертер
+        all_files = [
             self.input_dir / self.file_list.item(i).text()
             for i in range(self.file_list.count())
         ]
+        files = [
+            f for f in all_files
+            if not converter.input_extensions
+            or f.suffix.lower() in converter.input_extensions
+        ]
 
-        converter = CONVERTERS[self.format_combo.currentText()]()
+        skipped = len(all_files) - len(files)
+        if skipped:
+            print(
+                f"Skipping {skipped} file(s) that don't match "
+                f"{converter.display_name}"
+            )
+
+        if not files:
+            QMessageBox.warning(
+                self, "No matching files",
+                f"В выбранной папке нет файлов "
+                f"({', '.join(converter.input_extensions) or 'любые'}), "
+                f"подходящих для {converter.display_name}."
+            )
+            return
 
         service = ConversionService(
             converter=converter,
@@ -188,8 +259,12 @@ class MainWindow(QWidget):
         self.progress.setValue(0)
         self.worker.start()
 
+    # ==================================================================
+    # Worker callbacks
+    # ==================================================================
     def _on_progress(self, current: int, total: int) -> None:
         self.progress.setValue(current)
+        self.progress.setFormat(f"%v / %m ({current}/{total})")
 
     def _on_file_done(self, filename: str, success: bool, message: str) -> None:
         status = "✅" if success else "❌"
